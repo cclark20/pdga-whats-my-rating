@@ -382,3 +382,21 @@ class TestQueryParams:
         assert not at.exception
         markdown_texts = [m.value for m in at.markdown]
         assert any("Paul McBeth" in m for m in markdown_texts)
+
+
+class TestManualTournament:
+    def test_adding_manual_tournament_changes_rating(self):
+        mock_player = _make_mock_player()
+        with (
+            patch("classes.player.Player.__init__", lambda self, *a, **kw: None),
+            patch("classes.player.Player.__new__", lambda cls, *a, **kw: mock_player),
+        ):
+            at = _run_with_input("27523")
+            before = int(at.metric[0].value)
+            at.number_input[1].set_value(1300)  # round 1 rating
+            at.number_input[2].set_value(1200)  # round 2 rating
+            add = next(b for b in at.button if b.label == "Add tournament")
+            add.click().run()
+        assert not at.exception
+        assert int(at.metric[0].value) > before
+        assert any("(Manual)" in str(m.value) for m in list(at.markdown))
