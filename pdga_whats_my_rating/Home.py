@@ -6,6 +6,7 @@ import requests
 import streamlit as st
 from classes.player import Player
 from utils import figs
+from utils.manual_rounds import build_manual_rounds, manual_summary
 from utils.rating_calc import aged_out_rounds, calculate_rating
 
 logger = logging.getLogger(__name__)
@@ -55,7 +56,71 @@ with st.form("form"):
     submit = st.form_submit_button("Get Data")
 
 
-def show_player(pdga_no):
+def _manual_tournament_ui(player, pdga_no):
+    """Temporary what-if tournaments, kept only in this browser session."""
+    if st.session_state.get("manual_pdga") != pdga_no:
+        st.session_state["manual_pdga"] = pdga_no
+        st.session_state["manual_rounds"] = []
+    entries = st.session_state["manual_rounds"]
+
+    df = player.ratings_detail_df
+    division = (
+        df.sort_values("date")["division"].iloc[-1] if "division" in df else "Manual"
+    )
+
+    with st.expander(
+        "➕ Add a tournament manually (temporary)", expanded=bool(entries)
+    ):
+        st.caption(
+            "Played an event PDGA hasn't rated yet? Add it here to see its effect"
+            " now. Entries aren't saved: they disappear when you reload the page"
+            " or look up a different player."
+        )
+        # not an st.form: the number of rating inputs depends on the round
+        # count, which a form wouldn't apply until submit. The counter in the
+        # keys gives the next entry fresh, empty widgets.
+        k = st.session_state.setdefault("manual_form_n", 0)
+        name = st.text_input("Tournament name (optional)", key=f"m_name_{k}")
+        c1, c2 = st.columns(2)
+        date = c1.date_input("Event date", key=f"m_date_{k}")
+        n_rounds = c2.number_input(
+            "Rounds", min_value=1, max_value=10, value=2, key=f"m_rounds_{k}"
+        )
+        cols = st.columns(int(n_rounds))
+        ratings = [
+            col.number_input(
+                f"Round {r} rating",
+                min_value=0,
+                max_value=1300,
+                value=900,
+                step=1,
+                key=f"m_rating_{k}_{r}",
+            )
+            for r, col in enumerate(cols, start=1)
+        ]
+        if st.button("Add tournament", key=f"m_add_{k}"):
+            entries.append(build_manual_rounds(name, date, ratings, division))
+            st.session_state["manual_form_n"] = k + 1
+            st.rerun()
+
+        for i, entry in enumerate(entries):
+            row = entry.iloc[0]
+            label = (
+                f"{row['tournament']} — {row['date']:%Y-%m-%d}, "
+                f"ratings {', '.join(str(r) for r in entry['rating'])}"
+            )
+            col_a, col_b = st.columns([5, 1])
+            col_a.write(label)
+            if col_b.button("Remove", key=f"rm_manual_{i}"):
+                entries.pop(i)
+                st.rerun()
+
+    if not entries:
+        return pd.DataFrame()
+    return pd.concat(entries, ignore_index=True)
+
+
+def show_player(pdga_no, refresh=True):
     try:
         int(pdga_no)
     except ValueError:
@@ -68,15 +133,21 @@ def show_player(pdga_no):
         st.error("PDGA API URLs are not configured. Check app secrets.")
         return
 
+    cached = st.session_state.get("player_cache")
     try:
-        player = Player(
-            pdga_no,
-            api_urls=_PDGA_API_URLS,
-            on_retry=lambda attempt, wait: st.warning(
-                f"PDGA.com rate limit hit. Retrying in {wait:.0f}s..."
-                f" (attempt {attempt + 1})"
-            ),
-        )
+        if not refresh and cached and cached[0] == pdga_no:
+            # rerun triggered by a manual tournament: don't re-hit the PDGA API
+            player = cached[1]
+        else:
+            player = Player(
+                pdga_no,
+                api_urls=_PDGA_API_URLS,
+                on_retry=lambda attempt, wait: st.warning(
+                    f"PDGA.com rate limit hit. Retrying in {wait:.0f}s..."
+                    f" (attempt {attempt + 1})"
+                ),
+            )
+            st.session_state["player_cache"] = (pdga_no, player)
     except requests.exceptions.HTTPError as e:
         if e.response is not None and e.response.status_code == 429:
             st.error(
@@ -131,6 +202,13 @@ def show_player(pdga_no):
             "an unofficial rating from their round history."
         )
 
+    manual_rounds = _manual_tournament_ui(player, pdga_no)
+    new_tournaments = player.new_tournaments
+    if not manual_rounds.empty:
+        new_tournaments = pd.concat(
+            [new_tournaments, manual_summary(manual_rounds)], ignore_index=True
+        )
+
     # Compute official rating explanation from PDGA data (before new tournaments)
     official_df = None
     official_calc_rating = None
@@ -145,6 +223,8 @@ def show_player(pdga_no):
         ) = calculate_rating(player.official_ratings_detail_df)
 
     df = player.ratings_detail_df
+    if not manual_rounds.empty:
+        df = pd.concat([df, manual_rounds], ignore_index=True)
 
     # save original PDGA evaluated status before calculate_rating overwrites it
     has_original_evaluated = "evaluated" in df.columns
@@ -176,7 +256,7 @@ def show_player(pdga_no):
     n_used = len(df[df["used"] == "Yes"])
 
     if official_rating is not None:
-        if player.new_tournaments is None and calc_rating != official_rating:
+        if new_tournaments is None and calc_rating != official_rating:
             diff = abs(calc_rating - official_rating)
             link = _mailto(
                 f"What's My Rating - Rating Discrepancy (PDGA #{pdga_no})",
@@ -328,12 +408,12 @@ def show_player(pdga_no):
 
         # new tournaments
         st.markdown("#### New Tournaments")
-        if player.new_tournaments is not None:
+        if new_tournaments is not None:
             st.caption(
                 "These tournaments are not yet included in your official rating."
             )
             st.dataframe(
-                player.new_tournaments,
+                new_tournaments,
                 column_config=_link_col,
                 hide_index=True,
             )
@@ -432,4 +512,8 @@ def show_player(pdga_no):
 
 
 if submit or auto_load:
+    st.session_state["active_pdga"] = pdga_no
     show_player(pdga_no)
+elif st.session_state.get("active_pdga"):
+    # rerun from a widget inside the results (e.g. adding a manual tournament)
+    show_player(st.session_state["active_pdga"], refresh=False)
